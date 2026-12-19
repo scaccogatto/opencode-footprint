@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode V2 plugin API support.** The plugin now ships a second set of entrypoints under `plugins/footprint/` -- `index.ts` (server, `@opencode/plugin`) and `tui.tsx` (TUI, `@opencode/plugin/tui`) -- auto-discovered by OpenCode 2.x by convention. The V1 entrypoints (`co2-tracker.ts`, `co2-sidebar.tsx`, `tui.json`) keep working unchanged for OpenCode 1.x, and both generations share the same `plugins/lib/` modules, so the report and sidebar always agree.
+- `scope: "all"` argument on the `co2_report` tool: returns the all-time footprint summed across every OpenCode session on the host (sessions, period, total tokens, energy, total CO2e, API cost), billed per model like the session report. Exported as `co2-alltime.json` / `co2-alltime.md` when `export` is passed.
+- The `/co2` command now also runs the all-time scope and presents a "Cumulative" section next to the session report.
+- The session report now reconciles the message-derived token breakdown against the session's authoritative aggregate (`session.get`): token totals and cost survive context compaction, and a truncated message list is scaled up per token type to match the aggregate.
+- Token aggregation accepts both the V1 message shape (`role`/`modelID`/`providerID`) and the V2 shape (`type: "assistant"` / `model: { id, providerID }`) for the same math (`providerIDOf`, `sumModelTokens`).
+
 ### Changed
 
 - The `/co2` report (`co2_report` tool) is now computed from the session's full message history, read through the OpenCode SDK, instead of from events seen by the running process. Resumed sessions and sessions started before an OpenCode restart are now reported in full, and the report always matches the sidebar.
@@ -14,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `co2-tracker.ts` now uses OpenCode's V1 plugin module shape (`export default { id, server }`) and exports nothing else. The pure logic moved to `plugins/lib/co2-core.ts` and `plugins/lib/co2-report.ts`.
 - Token counts in the report are always formatted with `en-US` digit grouping, independent of the host locale.
 - Install flow: `INSTALL.md` now installs the latest tagged release (source archive of the tag) instead of downloading files from `main`, and takes dependency versions from that release's `.opencode/package.json`. Its shell snippet reports errors without exiting the agent's shell.
-- Documented a single minimum host version: OpenCode 1.18.0.
+- Documented a single minimum host version: OpenCode 1.18.0 (V2 entrypoints additionally require OpenCode 2.x).
+- `package.json` devDependencies now include the V2 SDK (`@opencode/plugin`, `@opencode/theme`) for typechecking the `plugins/footprint/` entrypoints; the V1 plugin dependencies are unchanged.
 
 ### Fixed
 

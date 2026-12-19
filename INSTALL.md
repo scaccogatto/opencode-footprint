@@ -18,13 +18,13 @@ Install the opencode-footprint plugin into this project from its latest tagged r
      *) echo "ERROR: could not resolve the latest release tag" >&2 ;;
    esac
    ```
-2. Copy the plugin files from the release into this project, overwriting older copies of the same files:
+2. Copy the plugin files from the release into this project, overwriting older copies of the same files. This copies both the V1 plugin files (`co2-tracker.ts`, `co2-sidebar.tsx`) and the V2 entrypoints under `plugins/footprint/`, all sharing `plugins/lib/`:
    ```sh
    mkdir -p .opencode/plugins .opencode/commands
    cp -R "$SRC/.opencode/plugins/." .opencode/plugins/
    cp "$SRC/.opencode/commands/co2.md" .opencode/commands/co2.md
    ```
-3. Register the sidebar panel: if `.opencode/tui.json` does not exist, copy `$SRC/.opencode/tui.json` to it. If it exists, add `"./plugins/co2-sidebar.tsx"` to its `plugin` array (keep every existing entry). TUI plugins are not auto-discovered from `.opencode/plugins/`, unlike the server plugin.
+3. Register the V1 sidebar panel for OpenCode 1.x: if `.opencode/tui.json` does not exist, copy `$SRC/.opencode/tui.json` to it. If it exists, add `"./plugins/co2-sidebar.tsx"` to its `plugin` array (keep every existing entry). On 1.x, TUI plugins are not auto-discovered from `.opencode/plugins/`, unlike the server plugin. On OpenCode 2.x `tui.json` is not needed: the V2 TUI entrypoint (`plugins/footprint/tui.tsx`) and server entrypoint (`plugins/footprint/index.ts`) are auto-discovered from their path.
 4. Merge the `dependencies` object of `$SRC/.opencode/package.json` into `.opencode/package.json` (create the file with just that `dependencies` object if it doesn't exist). Use the release's exact versions for those packages. Do not copy its `devDependencies` or `scripts`.
 5. Run `bun install` inside `.opencode/`.
 6. Delete the temporary directory (`rm -rf "$SRC"`), then confirm the installation by listing the installed files and reporting the installed release tag. Remind the user that the plugin needs OpenCode 1.18.0 or later.
