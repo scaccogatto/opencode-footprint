@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises"
+import { access, mkdtemp, readdir, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -14,14 +14,25 @@ import {
   getEcoGrade,
   getGridIntensity,
   PUE,
+  providerIDOf,
   sumEnergyKwh,
+  sumModelTokens,
   summarizeLifetime,
   upsertLifetimeSession,
   type LifetimeSessions,
   type ModelTokens,
   type UsageMessage,
 } from "./plugins/lib/co2-core.ts"
-import { buildReportData, buildSessionStats, formatReport } from "./plugins/lib/co2-report.ts"
+import {
+  buildAllTimeTotals,
+  buildReportData,
+  buildSessionStats,
+  formatAllTimeTotals,
+  formatReport,
+  normalizeAggregateTokens,
+  reconcileTokensByModel,
+  type SessionAggregate,
+} from "./plugins/lib/co2-report.ts"
 import { computeSessionCo2, formatLifetimeLine, formatSessionLine } from "./plugins/lib/co2-sidebar-logic.ts"
 
 // ---------------------------------------------------------------------------
@@ -377,6 +388,255 @@ test("buildReportData + formatReport: consistent numbers across JSON and markdow
 })
 
 // ---------------------------------------------------------------------------
+// V2 message shape: the host SDK sends `type: "assistant"` + nested
+// `model: { id, providerID }` for V2-authored sessions, alongside the legacy
+// `role`/`modelID`/`providerID` shape. Both must drive the same math.
+// ---------------------------------------------------------------------------
+
+test("providerIDOf: V1 top-level and V2 nested model.providerID", () => {
+  assert.equal(providerIDOf({ providerID: "anthropic" }), "anthropic")
+  assert.equal(providerIDOf({ model: { providerID: "openai" } }), "openai")
+  // V1 wins when both are present (message asserts its own provider).
+  assert.equal(providerIDOf({ providerID: "anthropic", model: { providerID: "openai" } }), "anthropic")
+  assert.equal(providerIDOf({}), undefined)
+  assert.equal(providerIDOf({ model: {} }), undefined)
+})
+
+test("aggregateTokensByModel: V2 shape (type/model) aggregates like V1", () => {
+  const messages = [
+    { type: "user" },
+    { type: "assistant", model: { id: "claude-sonnet-4-5" }, tokens: { input: 100, output: 50, cache: { read: 10, write: 5 } } },
+    { type: "assistant", model: { id: "claude-sonnet-4-5" }, tokens: { input: 200, output: 25 } },
+    { type: "assistant", model: { id: "claude-haiku-4-5" }, tokens: { input: 1000 } },
+  ]
+  const byModel = aggregateTokensByModel(messages)
+  assert.equal(byModel.size, 2)
+  assert.deepEqual(byModel.get("claude-sonnet-4-5"), {
+    input: 300,
+    output: 75,
+    reasoning: 0,
+    cacheRead: 10,
+    cacheWrite: 5,
+  })
+  assert.deepEqual(byModel.get("claude-haiku-4-5"), {
+    input: 1000,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+})
+
+test("sumModelTokens: totals a per-model map into one ModelTokens", () => {
+  const byModel = new Map<string, ModelTokens>([
+    ["m1", { input: 10, output: 20, reasoning: 30, cacheRead: 40, cacheWrite: 50 }],
+    ["m2", { input: 100, output: 200, reasoning: 300, cacheRead: 400, cacheWrite: 500 }],
+  ])
+  assert.deepEqual(sumModelTokens(byModel), {
+    input: 110,
+    output: 220,
+    reasoning: 330,
+    cacheRead: 440,
+    cacheWrite: 550,
+  })
+})
+
+test("sumModelTokens: empty map yields all-zero tokens", () => {
+  assert.deepEqual(sumModelTokens(new Map()), {
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+})
+
+test("buildSessionStats: mixed V1/V2 shapes and per-model providers", () => {
+  const stats = buildSessionStats([
+    { type: "user" },
+    { type: "assistant", model: { id: "claude-opus-4", providerID: "anthropic" }, cost: 0.05, tokens: { input: 2000, output: 1000 }, time: { created: 1_000, completed: 2_000 } },
+    { role: "assistant", modelID: "gpt-5", providerID: "openai", cost: 0.02, tokens: { input: 500, output: 250 }, time: { created: 3_000 } },
+  ])
+  assert.equal(stats.messages, 2)
+  assert.ok(Math.abs(stats.costUsd - 0.07) < 1e-12)
+  assert.deepEqual(stats.providers, ["anthropic", "openai"])
+  assert.deepEqual(stats.tokensByModel.get("claude-opus-4"), {
+    input: 2000,
+    output: 1000,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+  // Duration spans the V2 message's created/completed pair and the V1 message.
+  assert.ok(Math.abs(stats.durationMinutes - (3_000 - 1_000) / 60_000) < 1e-12)
+})
+
+// ---------------------------------------------------------------------------
+// Session aggregates (Session.Info): normalizeAggregateTokens / reconcile
+// ---------------------------------------------------------------------------
+
+test("normalizeAggregateTokens: flattens the nested cache shape", () => {
+  assert.deepEqual(
+    normalizeAggregateTokens({ input: 100, output: 50, reasoning: 0, cache: { read: 10, write: 5 } }),
+    { input: 100, output: 50, reasoning: 0, cacheRead: 10, cacheWrite: 5 },
+  )
+})
+
+test("normalizeAggregateTokens: partial/missing fields come back as zeros", () => {
+  assert.deepEqual(normalizeAggregateTokens({ input: 10 }), {
+    input: 10,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+})
+
+test("normalizeAggregateTokens: non-object or missing input is undefined", () => {
+  assert.equal(normalizeAggregateTokens(undefined), undefined)
+  assert.equal(normalizeAggregateTokens(null), undefined)
+  assert.equal(normalizeAggregateTokens("tokens"), undefined)
+})
+
+test("reconcileTokensByModel: scales each token type by the message-list proportions", () => {
+  const messageBreakdown = new Map<string, ModelTokens>([
+    ["claude-sonnet-4-5", { input: 100, output: 50, reasoning: 0, cacheRead: 0, cacheWrite: 0 }],
+    ["claude-haiku-4-5", { input: 100, output: 50, reasoning: 0, cacheRead: 0, cacheWrite: 0 }],
+  ])
+  const aggregate: ModelTokens = { input: 600, output: 300, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+  const reconciled = reconcileTokensByModel(messageBreakdown, aggregate, "claude-sonnet-4-5")
+  // input: message total 200 -> aggregate 600 (3x); output: 100 -> 300 (3x)
+  assert.deepEqual(reconciled.get("claude-sonnet-4-5"), {
+    input: 300,
+    output: 150,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+  assert.deepEqual(reconciled.get("claude-haiku-4-5"), {
+    input: 300,
+    output: 150,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+})
+
+test("reconcileTokensByModel: token type absent from the message list keeps its message count", () => {
+  const messageBreakdown = new Map<string, ModelTokens>([
+    ["claude-sonnet-4-5", { input: 100, output: 0, reasoning: 10, cacheRead: 0, cacheWrite: 0 }],
+  ])
+  const aggregate: ModelTokens = { input: 500, output: 999, reasoning: 20, cacheRead: 0, cacheWrite: 0 }
+  const reconciled = reconcileTokensByModel(messageBreakdown, aggregate, "claude-sonnet-4-5")
+  // output has no message tokens -> scale 1 -> stays at 0; input 5x, reasoning 2x.
+  assert.deepEqual(reconciled.get("claude-sonnet-4-5"), {
+    input: 500,
+    output: 0,
+    reasoning: 20,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+})
+
+test("reconcileTokensByModel: empty message breakdown bills the aggregate to the session model", () => {
+  const aggregate: ModelTokens = { input: 500, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+  const reconciled = reconcileTokensByModel(new Map(), aggregate, "gpt-5")
+  assert.equal(reconciled.size, 1)
+  assert.deepEqual(reconciled.get("gpt-5"), aggregate)
+})
+
+test("reconcileTokensByModel: unknown session model falls back to 'unknown'", () => {
+  const aggregate: ModelTokens = { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+  const reconciled = reconcileTokensByModel(new Map(), aggregate, undefined)
+  assert.deepEqual(reconciled.get("unknown"), aggregate)
+})
+
+test("buildSessionStats: with an aggregate, tokens are reconciled to the authoritative totals", () => {
+  const aggregate: SessionAggregate = {
+    modelID: "claude-sonnet-4-5",
+    costUsd: 0.1,
+    tokens: { input: 10_000, output: 2_000, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+  const stats = buildSessionStats(history, aggregate)
+  const byModel = stats.tokensByModel
+  // history message totals: sonnet 8000/2000, haiku 2000/450, gpt-5 1000/500+500 reasoning...
+  // reconcile scales them to match the aggregate exactly.
+  const messageSums = {
+    input: 11_000,
+    output: 2_950,
+  }
+  const scaled = byModel.get("claude-sonnet-4-5")!
+  assert.ok(Math.abs(scaled.input - (8000 / messageSums.input) * 10_000) < 1)
+  assert.equal(stats.costUsd, 0.1) // aggregate cost wins over per-message sum
+})
+
+// ---------------------------------------------------------------------------
+// All-time (cross-session) totals
+// ---------------------------------------------------------------------------
+
+const allTimeAggregates: (SessionAggregate | null)[] = [
+  {
+    modelID: "claude-opus-4", // large
+    costUsd: 0.5,
+    tokens: { input: 1000, output: 500, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    created: 1_000,
+    updated: 2_000,
+  },
+  {
+    modelID: "claude-haiku-4-5", // small
+    costUsd: 0.1,
+    tokens: { input: 2000, output: 500, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    created: 3_000,
+    updated: 4_000,
+  },
+  null,
+]
+
+test("buildAllTimeTotals: sums sessions, cost, tokens and bills each model at its own rate", () => {
+  const totals = buildAllTimeTotals(allTimeAggregates, 400)
+  assert.equal(totals.sessions, 2) // null entry skipped
+  assert.ok(Math.abs(totals.costUsd - 0.6) < 1e-12)
+  assert.deepEqual(totals.tokens, {
+    input: 3000,
+    output: 1000,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+  assert.equal(totals.totalTokens, 4000)
+  assert.equal(totals.firstAt, 1_000)
+  assert.equal(totals.latestAt, 4_000)
+  const opusKwh = 1500 * 0.000003 * PUE
+  const haikuKwh = 2500 * 0.0000003 * PUE
+  assert.ok(Math.abs(totals.energyKwh - (opusKwh + haikuKwh)) < 1e-12)
+  assert.ok(Math.abs(totals.co2Grams - (opusKwh + haikuKwh) * 400) < 1e-9)
+  // A large model's tokens must outweigh the small model's, per-token.
+  assert.ok(opusKwh > haikuKwh)
+})
+
+test("buildAllTimeTotals: empty input yields all-zero totals, no NaN", () => {
+  const totals = buildAllTimeTotals([], 400)
+  assert.equal(totals.sessions, 0)
+  assert.equal(totals.totalTokens, 0)
+  assert.equal(totals.energyKwh, 0)
+  assert.equal(totals.co2Grams, 0)
+  assert.equal(totals.firstAt, undefined)
+  assert.equal(totals.latestAt, undefined)
+  assert.ok(!Number.isNaN(totals.co2Grams))
+})
+
+test("formatAllTimeTotals: renders the markdown section with en-US numbers", () => {
+  const totals = buildAllTimeTotals(allTimeAggregates, 400)
+  const text = formatAllTimeTotals(totals, 400, 5_000)
+  assert.ok(text.includes("## Eco Report | All-Time Footprint (all sessions)"))
+  assert.ok(text.includes("| Sessions | 2 |"))
+  assert.ok(text.includes("| Total tokens | 4,000 |"))
+  assert.ok(text.includes("| API cost | $0.60 |"))
+  assert.ok(text.includes("| Input | 3,000 |"))
+  assert.ok(text.includes("Grid intensity: **400 gCO2/kWh**"))
+})
+
+// ---------------------------------------------------------------------------
 // Loader contract: OpenCode globs top-level plugins/*.{ts,js} and, unless a
 // module default exports a V1 plugin object, calls every export as a plugin.
 // ---------------------------------------------------------------------------
@@ -396,6 +656,96 @@ test("every top-level server plugin file exports only a V1 default { id, server 
     assert.equal(typeof plugin.server, "function", `${file} default export needs server()`)
     assert.equal(plugin.tui, undefined, `${file} must not export both server() and tui()`)
   }
+})
+
+// ---------------------------------------------------------------------------
+// V2 loader contract: OpenCode's V2 plugin discovery reads
+// `plugins/<name>/index.ts` (server) and `plugins/<name>/tui.tsx` (TUI) as
+// entrypoints. Node's type stripping does not transform JSX, so the .tsx
+// shape is checked by importing (under bun) or statically (under node).
+// ---------------------------------------------------------------------------
+
+const isBun = typeof process.versions["bun"] === "string"
+
+test("V2 server entrypoint: plugins/footprint/index.ts default is { id, setup }, no server()", async () => {
+  const mod = await import("./plugins/footprint/index.ts")
+  assert.deepEqual(Object.keys(mod), ["default"])
+  const plugin = mod.default as unknown as Record<string, unknown>
+  assert.equal(typeof plugin.id, "string")
+  assert.ok((plugin.id as string).trim().length > 0)
+  assert.equal(typeof plugin.setup, "function", "V2 server entrypoint needs setup()")
+  assert.equal(plugin.server, undefined, "V2 entrypoint must not use the V1 server() shape")
+  assert.equal(plugin.tui, undefined)
+})
+
+test("V2 server plugin registers the co2_report tool with session and all scopes", async () => {
+  const mod = await import("./plugins/footprint/index.ts")
+  const plugin = mod.default as unknown as {
+    setup: (ctx: unknown) => Promise<unknown>
+  }
+
+  const added: Array<{ name: string; input: unknown; execute: (input: unknown, ctx: unknown) => Promise<unknown> }> = []
+  const ctx = {
+    location: { directory: "/unused" },
+    session: {
+      context: async () => history,
+      get: async () => null,
+      list: async () => ({ data: [] }),
+    },
+    tool: {
+      transform: async (fn: (editor: { add: (tool: unknown) => void }) => unknown) =>
+        fn({ add: (tool) => added.push(tool as (typeof added)[number]) }),
+    },
+  }
+  await plugin.setup(ctx)
+
+  assert.equal(added.length, 1)
+  const tool = added[0]
+  assert.equal(tool.name, "co2_report")
+  const input = tool.input as { properties: Record<string, { enum?: string[] }> }
+  assert.deepEqual(input.properties.scope?.enum, ["session", "all"])
+  assert.deepEqual(input.properties.export?.enum, ["json", "markdown"])
+
+  // Session scope reads the message history and builds the report.
+  const output = (await tool.execute({}, { sessionID: "s1" })) as { content: string }
+  assert.ok(typeof output.content === "string")
+  assert.ok(output.content.includes("| Messages | 3 |"))
+
+  // All scope over an empty session list yields the no-data notice.
+  const allOutput = (await tool.execute({ scope: "all" }, { sessionID: "s1" })) as { content: string }
+  assert.ok(allOutput.content.startsWith("No usage data recorded yet"))
+})
+
+test("V2 tui entrypoint: plugins/footprint/tui.tsx default is { id, setup }", async () => {
+  const tuiPath = path.join(import.meta.dirname, "plugins", "footprint", "tui.tsx")
+  if (isBun) {
+    const mod = await import(pathToFileURL(tuiPath).href)
+    assert.deepEqual(Object.keys(mod), ["default"])
+    const plugin = mod.default as unknown as Record<string, unknown>
+    assert.equal(typeof plugin.id, "string")
+    assert.equal(typeof plugin.setup, "function", "V2 tui entrypoint needs setup()")
+    assert.equal(plugin.server, undefined)
+  } else {
+    // Node cannot execute TSX: check the entrypoint's shape statically.
+    const source = await readFile(tuiPath, "utf8")
+    assert.ok(source.includes('export default Plugin.define'))
+    assert.ok(source.includes('id: "opencode-footprint.co2-sidebar"'))
+    assert.ok(source.includes("setup(context)"))
+    assert.ok(source.includes('append: "sidebar.footer"'))
+    assert.ok(!source.includes("server("), "V2 tui entrypoint must not export a server")
+  }
+})
+
+test("V2 server entrypoint reuses the shared lib (plugins/lib) like the V1 plugin", async () => {
+  // Both generations import from `../lib/` (respectively `./lib/`), so they
+  // share one implementation and the report/sidebar always agree.
+  const serverSource = await readFile(path.join(import.meta.dirname, "plugins", "footprint", "index.ts"), "utf8")
+  assert.ok(serverSource.includes('from "../lib/co2-core.ts"'))
+  assert.ok(serverSource.includes('from "../lib/co2-report.ts"'))
+  const tuiPath = path.join(import.meta.dirname, "plugins", "footprint", "tui.tsx")
+  const tuiSource = await readFile(tuiPath, "utf8")
+  assert.ok(tuiSource.includes('from "../lib/co2-core.ts"'))
+  assert.ok(tuiSource.includes('from "../lib/co2-sidebar-logic.ts"'))
 })
 
 // ---------------------------------------------------------------------------
