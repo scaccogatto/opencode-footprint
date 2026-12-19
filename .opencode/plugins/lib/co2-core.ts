@@ -1,11 +1,14 @@
 // Pure CO2 model shared by the server plugin (co2-tracker.ts), the TUI
-// sidebar (co2-sidebar.tsx) and the unit tests.
+// sidebar (co2-sidebar.tsx), the V2 plugin entrypoints (plugins/footprint/)
+// and the unit tests.
 //
 // Lives under plugins/lib/, not directly in plugins/, on purpose: OpenCode's
 // server plugin loader auto-globs every top-level `plugins/*.{ts,js}` file
 // and, for a module without a V1 default export, calls each of its exports
-// as `server(input, options)`. A one-level-deeper path is invisible to that
-// (non-recursive) glob, so these helpers never get misloaded as plugins.
+// as `server(input, options)`. The V2 loader, for its part, only treats
+// `plugins/<name>/index.ts` and `plugins/<name>/tui.tsx` as entrypoints.
+// A one-level-deeper path is invisible to both, so these helpers never get
+// misloaded as plugins.
 //
 // ---------------------------------------------------------------------------
 // CO2 emission model
@@ -162,6 +165,12 @@ export function emptyModelTokens(): ModelTokens {
   return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
 }
 
+// Sums a per-model token map into a single ModelTokens, e.g. to compare a
+// session's message-derived tokens against the host's session-level aggregate.
+export function sumModelTokens(byModel: ReadonlyMap<string, ModelTokens>): ModelTokens {
+  return [...byModel.values()].reduce(addModelTokens, emptyModelTokens())
+}
+
 export function addModelTokens(a: ModelTokens, b: ModelTokens): ModelTokens {
   return {
     input: a.input + b.input,
@@ -172,14 +181,18 @@ export function addModelTokens(a: ModelTokens, b: ModelTokens): ModelTokens {
   }
 }
 
-// Structural view of the host SDK's Message union (user | assistant). Every
+// Structural view of the host SDK's message union, accepting both the V1
+// shape (`role`, `modelID`, `providerID` at the top level) and the V2 shape
+// (`type: "assistant"`, `model: { id, providerID }`) side by side. Every
 // field is optional and `unknown`, so both the typed SDK messages and
 // partially populated (streaming or malformed) records are accepted, and
 // every value is validated before use.
 export interface UsageMessage {
   role?: unknown
+  type?: unknown
   modelID?: unknown
   providerID?: unknown
+  model?: { id?: unknown; providerID?: unknown }
   cost?: unknown
   tokens?: {
     input?: unknown
@@ -195,7 +208,20 @@ export function safeNumber(value: unknown): number {
 }
 
 function isAssistant(message: UsageMessage | null | undefined): message is UsageMessage {
-  return message?.role === "assistant"
+  return message?.role === "assistant" || message?.type === "assistant"
+}
+
+function modelIDOf(message: UsageMessage): string | undefined {
+  if (typeof message.modelID === "string") return message.modelID
+  const nested = message.model?.id
+  return typeof nested === "string" ? nested : undefined
+}
+
+// Provider id, V1 (`providerID` at the top level) or V2 (`model.providerID`).
+export function providerIDOf(message: UsageMessage): string | undefined {
+  if (typeof message.providerID === "string") return message.providerID
+  const nested = message.model?.providerID
+  return typeof nested === "string" ? nested : undefined
 }
 
 function messageTokens(message: UsageMessage): ModelTokens {
@@ -210,7 +236,7 @@ function messageTokens(message: UsageMessage): ModelTokens {
 
 export function aggregateTokensByModel(messages: readonly (UsageMessage | null | undefined)[]): Map<string, ModelTokens> {
   return messages.filter(isAssistant).reduce((byModel, message) => {
-    const modelID = typeof message.modelID === "string" ? message.modelID : "unknown"
+    const modelID = modelIDOf(message) ?? "unknown"
     return byModel.set(modelID, addModelTokens(byModel.get(modelID) ?? emptyModelTokens(), messageTokens(message)))
   }, new Map<string, ModelTokens>())
 }
@@ -282,7 +308,8 @@ export function computeEquivalents(co2Grams: number, energyKwh: number): Equival
 // ---------------------------------------------------------------------------
 // Cross-session (lifetime) totals: pure reducer over a persisted
 // per-session map. TUI-side callers (the sidebar) persist this shape via
-// api.kv. This module only owns the math so it stays testable.
+// api.kv (V1) / context.storage (V2). This module only owns the math so it
+// stays testable.
 // ---------------------------------------------------------------------------
 
 export interface LifetimeSessionTotal {
