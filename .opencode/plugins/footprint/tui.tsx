@@ -87,7 +87,7 @@ function Footer(props: {
     })
   })
 
-  const lifetime = createMemo(() => summarizeLifetime(props.lifetime))
+  const lifetime = createMemo(() => summarizeLifetime(props.lifetime ?? {}))
 
   return (
     <Show when={summary().messages > 0}>

@@ -350,8 +350,9 @@ export interface LifetimeSummary {
   sessions: number
 }
 
-export function summarizeLifetime(sessions: LifetimeSessions): LifetimeSummary {
-  const totals = Object.values(sessions)
+export function summarizeLifetime(sessions: LifetimeSessions | undefined): LifetimeSummary {
+  // The side panel's storage signal can emit undefined before hydration.
+  const totals = Object.values(sessions ?? {})
   return {
     grams: totals.reduce((sum, t) => sum + t.grams, 0),
     kwh: totals.reduce((sum, t) => sum + t.kwh, 0),

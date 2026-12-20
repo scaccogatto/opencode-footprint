@@ -36,6 +36,8 @@ export function formatSessionLine(summary: SessionCo2Summary): string {
   return `${summary.grade}  ${summary.co2Grams.toFixed(2)}g CO2  ${summary.energyKwh.toFixed(4)} kWh`
 }
 
-export function formatLifetimeLine(lifetime: LifetimeSummary): string {
+export function formatLifetimeLine(lifetime: LifetimeSummary | undefined): string {
+  // Defensive: the storage signal can briefly be undefined before hydration.
+  if (!lifetime) return "lifetime: n/a"
   return `lifetime: ${lifetime.grams.toFixed(1)} g`
 }

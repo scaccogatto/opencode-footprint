@@ -216,6 +216,13 @@ test("summarizeLifetime: empty map yields all-zero summary, no NaN", () => {
   assert.deepEqual(summary, { grams: 0, kwh: 0, sessions: 0 })
 })
 
+test("summarizeLifetime: undefined input (storage not hydrated yet) yields all-zero summary", () => {
+  // The sidebar's durable store signal can emit undefined before hydration;
+  // the summary must degrade to zeros instead of throwing on Object.values.
+  const summary = summarizeLifetime(undefined)
+  assert.deepEqual(summary, { grams: 0, kwh: 0, sessions: 0 })
+})
+
 // ---------------------------------------------------------------------------
 // Sidebar logic: aggregateTokensByModel / computeSessionCo2 / formatting
 // ---------------------------------------------------------------------------
@@ -294,6 +301,9 @@ test("formatSessionLine / formatLifetimeLine: render the expected one-line strin
 
   const lifetime = formatLifetimeLine({ grams: 42.05, kwh: 1.2, sessions: 7 })
   assert.equal(lifetime, "lifetime: 42.0 g")
+
+  // Storage signal not hydrated yet: renders a placeholder instead of crashing.
+  assert.equal(formatLifetimeLine(undefined), "lifetime: n/a")
 })
 
 // ---------------------------------------------------------------------------
