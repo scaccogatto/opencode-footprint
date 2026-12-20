@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `/co2` command now also runs the all-time scope and presents a "Cumulative" section next to the session report.
 - The session report now reconciles the message-derived token breakdown against the session's authoritative aggregate (`session.get`): token totals and cost survive context compaction, and a truncated message list is scaled up per token type to match the aggregate.
 - Token aggregation accepts both the V1 message shape (`role`/`modelID`/`providerID`) and the V2 shape (`type: "assistant"` / `model: { id, providerID }`) for the same math (`providerIDOf`, `sumModelTokens`).
+- The V2 sidebar footer now shows the true all-time total across every session on the host (`total: X kg (N sessions)`), computed by the server plugin's `allTimeTotal` RPC from `session.list()` -- the same aggregation as `co2_report(scope: "all")` -- and refreshed after each step, falling back to the local persisted lifetime total if the RPC is unavailable.
 
 ### Changed
 

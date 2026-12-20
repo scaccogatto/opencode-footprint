@@ -23,6 +23,7 @@ import {
   normalizeAggregateTokens,
   type SessionAggregate,
 } from "../lib/co2-report.ts"
+import { FootprintRpc } from "../lib/co2-rpc.ts"
 
 const NO_DATA_MESSAGE =
   "No usage data recorded yet for this session. " +
@@ -108,6 +109,23 @@ export default Plugin.define({
       return out
     }
 
+    // All-time total for the TUI sidebar, computed with the exact same
+    // session-list aggregation as `co2_report(scope: "all")` so both views
+    // always agree.
+    const allTimeTotal = async () => {
+      const aggregates = await allSessionInfos()
+      const totals = buildAllTimeTotals(aggregates, getGridIntensity())
+      return { grams: totals.co2Grams, kwh: totals.energyKwh, sessions: totals.sessions }
+    }
+
+    let disposeRpc: (() => Promise<void>) | undefined
+    if (ctx.rpc && typeof ctx.rpc.register === "function") {
+      const registration = await ctx.rpc.register(FootprintRpc, {
+        allTimeTotal: async () => allTimeTotal(),
+      })
+      disposeRpc = () => registration.dispose()
+    }
+
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "co2_report",
@@ -180,5 +198,9 @@ export default Plugin.define({
         },
       })
     })
+
+    return async () => {
+      if (disposeRpc) await disposeRpc()
+    }
   },
 })

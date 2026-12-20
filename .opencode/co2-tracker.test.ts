@@ -35,7 +35,14 @@ import {
   reconcileTokensByModel,
   type SessionAggregate,
 } from "./plugins/lib/co2-report.ts"
-import { computeSessionCo2, formatLifetimeLine, formatSessionLine } from "./plugins/lib/co2-sidebar-logic.ts"
+import {
+  computeSessionCo2,
+  formatLifetimeLine,
+  formatSessionLine,
+  formatTotalLine,
+  normalizeTotalSummary,
+} from "./plugins/lib/co2-sidebar-logic.ts"
+import { ALL_TIME_RPC_ID, FootprintRpc } from "./plugins/lib/co2-rpc.ts"
 
 // ---------------------------------------------------------------------------
 // classifyModel
@@ -304,6 +311,26 @@ test("formatSessionLine / formatLifetimeLine: render the expected one-line strin
 
   // Storage signal not hydrated yet: renders a placeholder instead of crashing.
   assert.equal(formatLifetimeLine(undefined), "lifetime: n/a")
+})
+
+test("formatTotalLine: renders the all-time total in g or kg with the session count", () => {
+  assert.equal(formatTotalLine({ grams: 42.5, kwh: 1.2, sessions: 7 }), "total: 42.5 g (7 sessions)")
+  assert.equal(formatTotalLine({ grams: 618.48, kwh: 0.0124, sessions: 1 }), "total: 618.5 g (1 session)")
+  assert.equal(formatTotalLine({ grams: 17_297, kwh: 345.94, sessions: 52 }), "total: 17.3 kg (52 sessions)")
+  assert.equal(formatTotalLine(undefined), "total: n/a")
+})
+
+test("normalizeTotalSummary: accepts well-formed RPC payloads and rejects malformed ones", () => {
+  assert.deepEqual(normalizeTotalSummary({ grams: 12.5, kwh: 0.25, sessions: 3 }), {
+    grams: 12.5,
+    kwh: 0.25,
+    sessions: 3,
+  })
+  assert.equal(normalizeTotalSummary(null), undefined)
+  assert.equal(normalizeTotalSummary("12.5"), undefined)
+  assert.equal(normalizeTotalSummary({ grams: "12.5", kwh: 0.25, sessions: 3 }), undefined)
+  assert.equal(normalizeTotalSummary({ grams: Number.NaN, kwh: 0.25, sessions: 3 }), undefined)
+  assert.equal(normalizeTotalSummary({ grams: 12.5, kwh: 0.25 }), undefined)
 })
 
 // ---------------------------------------------------------------------------
@@ -896,6 +923,80 @@ test("V2 server plugin registers the co2_report tool with session and all scopes
   assert.ok(allOutput.content.startsWith("No usage data recorded yet"))
 })
 
+test("V2 server plugin registers the allTimeTotal RPC used by the TUI sidebar", async () => {
+  const mod = await import("./plugins/footprint/index.ts")
+  const plugin = mod.default as unknown as {
+    setup: (ctx: unknown) => Promise<(() => Promise<void>) | void>
+  }
+
+  let registeredId: string | undefined
+  let handler: ((input: unknown, context: unknown) => Promise<unknown>) | undefined
+  let disposed = false
+  const ctx = {
+    location: { directory: "/unused" },
+    session: {
+      context: async () => history,
+      get: async () => null,
+      list: async () => ({
+        data: [
+          {
+            id: "s1",
+            model: { id: "claude-opus-4", providerID: "anthropic" },
+            cost: 0.5,
+            tokens: { input: 1000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+            time: { created: 1_000, updated: 2_000 },
+          },
+          {
+            id: "s2",
+            model: { id: "claude-haiku-4-5", providerID: "anthropic" },
+            cost: 0.1,
+            tokens: { input: 2000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+            time: { created: 3_000, updated: 4_000 },
+          },
+        ],
+        cursor: {},
+      }),
+    },
+    rpc: {
+      register: async (definition: { id: string }, handlers: Record<string, typeof handler>) => {
+        registeredId = definition.id
+        handler = handlers.allTimeTotal
+        return {
+          dispose: async () => {
+            disposed = true
+          },
+        }
+      },
+    },
+    tool: { transform: async () => ({ dispose: async () => {} }) },
+  }
+  const cleanup = await plugin.setup(ctx)
+
+  assert.equal(registeredId, ALL_TIME_RPC_ID)
+  assert.equal(FootprintRpc.id, ALL_TIME_RPC_ID)
+  assert.ok(handler, "allTimeTotal handler must be registered")
+
+  const saved = process.env.OPENCODE_CO2_GRID_INTENSITY
+  process.env.OPENCODE_CO2_GRID_INTENSITY = "400"
+  try {
+    const total = (await handler({}, { signal: new AbortController().signal })) as {
+      grams: number
+      kwh: number
+      sessions: number
+    }
+    const expected = buildAllTimeTotals(allTimeAggregates.slice(0, 2), 400)
+    assert.equal(total.sessions, 2)
+    assert.ok(Math.abs(total.kwh - expected.energyKwh) < 1e-12)
+    assert.ok(Math.abs(total.grams - expected.co2Grams) < 1e-9)
+  } finally {
+    if (saved === undefined) delete process.env.OPENCODE_CO2_GRID_INTENSITY
+    else process.env.OPENCODE_CO2_GRID_INTENSITY = saved
+  }
+
+  if (typeof cleanup === "function") await cleanup()
+  assert.equal(disposed, true)
+})
+
 test("V2 tui entrypoint: plugins/footprint/tui.tsx default is { id, setup }", async () => {
   const tuiPath = path.join(import.meta.dirname, "plugins", "footprint", "tui.tsx")
   if (isBun) {
@@ -926,6 +1027,8 @@ test("V2 server entrypoint reuses the shared lib (plugins/lib) like the V1 plugi
   const tuiSource = await readFile(tuiPath, "utf8")
   assert.ok(tuiSource.includes('from "../lib/co2-core.ts"'))
   assert.ok(tuiSource.includes('from "../lib/co2-sidebar-logic.ts"'))
+  assert.ok(tuiSource.includes('from "../lib/co2-rpc.ts"'))
+  assert.ok(tuiSource.includes("context.client.rpc(FootprintRpc)"))
 })
 
 // ---------------------------------------------------------------------------

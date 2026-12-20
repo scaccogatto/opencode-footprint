@@ -41,3 +41,29 @@ export function formatLifetimeLine(lifetime: LifetimeSummary | undefined): strin
   if (!lifetime) return "lifetime: n/a"
   return `lifetime: ${lifetime.grams.toFixed(1)} g`
 }
+
+export function formatTotalLine(total: LifetimeSummary | undefined): string {
+  if (!total) return "total: n/a"
+  const amount = total.grams >= 1000 ? `${(total.grams / 1000).toFixed(1)} kg` : `${total.grams.toFixed(1)} g`
+  const sessions = total.sessions === 1 ? "1 session" : `${total.sessions} sessions`
+  return `total: ${amount} (${sessions})`
+}
+
+// Narrow the RPC payload before trusting it: JSON Schema output is typed as
+// unknown on the client even though the server validates it at runtime.
+export function normalizeTotalSummary(value: unknown): LifetimeSummary | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const record = value as Record<string, unknown>
+  const { grams, kwh, sessions } = record
+  if (
+    typeof grams !== "number" ||
+    !Number.isFinite(grams) ||
+    typeof kwh !== "number" ||
+    !Number.isFinite(kwh) ||
+    typeof sessions !== "number" ||
+    !Number.isFinite(sessions)
+  ) {
+    return undefined
+  }
+  return { grams, kwh, sessions }
+}

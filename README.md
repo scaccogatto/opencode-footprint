@@ -220,11 +220,11 @@ A TUI plugin renders the current session's eco grade and an all-time total in th
 
 ```
 B  1.18g CO2  0.0118 kWh
-lifetime: 47.6 g
+total: 47.6 g (3 sessions)
 ```
 
 - Line 1: session eco grade, CO2 grams, and energy (kWh) for the open session -- recomputed reactively as messages stream in, from the same message history and the same `lib/co2-core.ts` math as the `/co2` report, so both always agree.
-- Line 2: `lifetime: X g` -- an all-time CO2 total accumulated across every session, persisted via OpenCode's storage (the TUI key-value store on 1.x, `context.storage` on 2.x, same `co2.lifetime.sessions` key) so it survives restarts.
+- Line 2: an all-time total across every session on the host. On V2 it is computed by the server plugin's `allTimeTotal` RPC from `session.list()` -- the same aggregation as `co2_report(scope: "all")` -- so the sidebar matches `/co2 all` (and refreshes after each step). If the RPC is unavailable, it falls back to `lifetime: X g`, a local total accumulated across sessions seen by the TUI and persisted via `context.storage` (`co2.lifetime.sessions`). V1 keeps the persisted `lifetime: X g` line.
 
 The TUI entrypoint lives in two flavors, one per host generation:
 
@@ -246,6 +246,7 @@ The TUI entrypoint lives in two flavors, one per host generation:
     lib/
       co2-core.ts          # Pure CO2 model: classification, energy, grade, equivalents, lifetime totals
       co2-report.ts        # Pure report builder (markdown + JSON) over a session's message history
+      co2-rpc.ts           # Shared V2 RPC definition for the sidebar's all-time total
       co2-sidebar-logic.ts # Pure sidebar logic (session summary, formatting)
   commands/
     co2.md               # Slash command definition for /co2
