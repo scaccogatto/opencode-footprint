@@ -14,6 +14,7 @@ import {
   getEcoGrade,
   getGridIntensity,
   PUE,
+  providerByModelOf,
   providerIDOf,
   sumEnergyKwh,
   sumModelTokens,
@@ -27,6 +28,7 @@ import {
   buildAllTimeTotals,
   buildReportData,
   buildSessionStats,
+  computeProviderEnergyBreakdown,
   formatAllTimeTotals,
   formatReport,
   normalizeAggregateTokens,
@@ -354,6 +356,14 @@ test("buildSessionStats: per-model tokens, cost, providers and duration from his
   assert.equal(stats.messages, 3)
   assert.ok(Math.abs(stats.costUsd - 0.034) < 1e-12)
   assert.deepEqual(stats.providers, ["anthropic", "openai"])
+  assert.deepEqual(
+    [...stats.providerByModel.entries()].sort(),
+    [
+      ["claude-haiku-4-5", "anthropic"],
+      ["claude-sonnet-4-5", "anthropic"],
+      ["gpt-5", "openai"],
+    ],
+  )
   // First message created (1_000_000) to last activity (1_130_000).
   assert.ok(Math.abs(stats.durationMinutes - 130_000 / 60_000) < 1e-12)
   assert.deepEqual(stats.tokensByModel.get("gpt-5"), {
@@ -377,6 +387,15 @@ test("buildReportData + formatReport: consistent numbers across JSON and markdow
   const data = buildReportData(buildSessionStats(history), 400)
   assert.equal(data.totalTokens, 15450)
   assert.deepEqual(data.tokensByType, { input: 11000, output: 2950, reasoning: 500, cacheRead: 1000, cacheWrite: 0 })
+  // Per-provider breakdown groups the per-model lines and sums back to them.
+  assert.equal(data.providerBreakdown.reduce((s, p) => s + p.tokens, 0), data.totalTokens)
+  assert.ok(Math.abs(data.providerBreakdown.reduce((s, p) => s + p.energyKwh, 0) - data.energyKwh) < 1e-12)
+  const anthropic = data.providerBreakdown.find((p) => p.providerID === "anthropic")!
+  const openai = data.providerBreakdown.find((p) => p.providerID === "openai")!
+  assert.equal(anthropic.tokens, 12_450) // sonnet 10,000 + haiku 2,450
+  assert.equal(openai.tokens, 3_000)
+  // Larger provider first: anthropic's medium+small energies beat openai's medium.
+  assert.equal(data.providerBreakdown[0].providerID, "anthropic")
   const report = formatReport(data)
   assert.ok(report.includes(`**Session Grade: ${data.grade}**`))
   assert.ok(report.includes("| Total tokens | 15,450 |"))
@@ -385,6 +404,49 @@ test("buildReportData + formatReport: consistent numbers across JSON and markdow
   assert.ok(report.includes("Your session's footprint is roughly equal to:"))
   assert.ok(report.includes("### Token Breakdown"))
   assert.ok(report.includes("- anthropic\n- openai"))
+  assert.ok(report.includes("### Per-Provider Breakdown"))
+  assert.ok(report.includes("| anthropic | 12,450 |"))
+  assert.ok(report.includes("| openai | 3,000 |"))
+})
+
+// ---------------------------------------------------------------------------
+// Per-provider breakdown (provider labels attached to the per-model energies)
+// ---------------------------------------------------------------------------
+
+test("computeProviderEnergyBreakdown: groups per-model energies by provider, largest energy first", () => {
+  const tokensByModel = new Map<string, ModelTokens>([
+    ["claude-haiku-4-5", { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }], // small
+    ["claude-sonnet-4-5", { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }], // medium
+    ["gpt-5", { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }], // medium
+  ])
+  const providerByModel = new Map<string, string>([
+    ["claude-haiku-4-5", "anthropic"],
+    ["claude-sonnet-4-5", "anthropic"],
+    ["gpt-5", "openai"],
+  ])
+  const byProvider = computeProviderEnergyBreakdown(tokensByModel, providerByModel)
+  assert.equal(byProvider.length, 2)
+  const anthropic = byProvider.find((p) => p.providerID === "anthropic")!
+  const openai = byProvider.find((p) => p.providerID === "openai")!
+  assert.equal(anthropic.tokens, 2000)
+  assert.equal(openai.tokens, 1000)
+  assert.ok(Math.abs(anthropic.energyKwh - (1000 * 0.0000003 + 1000 * 0.000001) * PUE) < 1e-12)
+  assert.ok(Math.abs(openai.energyKwh - 1000 * 0.000001 * PUE) < 1e-12)
+  assert.equal(byProvider[0].providerID, "anthropic")
+})
+
+test("computeProviderEnergyBreakdown: models without a provider roll up under unknown", () => {
+  const tokensByModel = new Map<string, ModelTokens>([
+    ["mystery", { input: 500, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }],
+  ])
+  const byProvider = computeProviderEnergyBreakdown(tokensByModel, new Map())
+  assert.equal(byProvider.length, 1)
+  assert.equal(byProvider[0].providerID, "unknown")
+  assert.equal(byProvider[0].tokens, 500)
+})
+
+test("computeProviderEnergyBreakdown: empty input yields no entries", () => {
+  assert.deepEqual(computeProviderEnergyBreakdown(new Map(), new Map()), [])
 })
 
 // ---------------------------------------------------------------------------
@@ -400,6 +462,20 @@ test("providerIDOf: V1 top-level and V2 nested model.providerID", () => {
   assert.equal(providerIDOf({ providerID: "anthropic", model: { providerID: "openai" } }), "anthropic")
   assert.equal(providerIDOf({}), undefined)
   assert.equal(providerIDOf({ model: {} }), undefined)
+})
+
+test("providerByModelOf: maps V1 and V2 model ids to their providers, last wins, provider-less skipped", () => {
+  const byModel = providerByModelOf([
+    { type: "user" },
+    { type: "assistant", model: { id: "claude-opus-4", providerID: "anthropic" }, tokens: { input: 1 } },
+    { role: "assistant", modelID: "gpt-5", providerID: "openai", tokens: { input: 1 } },
+    { role: "assistant", modelID: "gpt-5", providerID: "azure-openai", tokens: { input: 1 } },
+    { role: "assistant", modelID: "no-provider", tokens: { input: 1 } },
+  ])
+  assert.deepEqual([...byModel.entries()], [
+    ["claude-opus-4", "anthropic"],
+    ["gpt-5", "azure-openai"],
+  ])
 })
 
 test("aggregateTokensByModel: V2 shape (type/model) aggregates like V1", () => {
@@ -460,6 +536,8 @@ test("buildSessionStats: mixed V1/V2 shapes and per-model providers", () => {
   assert.equal(stats.messages, 2)
   assert.ok(Math.abs(stats.costUsd - 0.07) < 1e-12)
   assert.deepEqual(stats.providers, ["anthropic", "openai"])
+  assert.equal(stats.providerByModel.get("claude-opus-4"), "anthropic")
+  assert.equal(stats.providerByModel.get("gpt-5"), "openai")
   assert.deepEqual(stats.tokensByModel.get("claude-opus-4"), {
     input: 2000,
     output: 1000,
@@ -570,6 +648,24 @@ test("buildSessionStats: with an aggregate, tokens are reconciled to the authori
   assert.equal(stats.costUsd, 0.1) // aggregate cost wins over per-message sum
 })
 
+test("buildSessionStats: aggregate provider fills a compacted session's missing provider", () => {
+  // No assistant messages: the aggregate's tokens go to the session model and
+  // its provider must surface in providerByModel (not "unknown").
+  const stats = buildSessionStats([], {
+    modelID: "claude-opus-4",
+    providerID: "anthropic",
+    tokens: { input: 500, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+  })
+  assert.deepEqual([...stats.providerByModel.entries()], [["claude-opus-4", "anthropic"]])
+  assert.deepEqual(stats.tokensByModel.get("claude-opus-4"), {
+    input: 500,
+    output: 100,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  })
+})
+
 // ---------------------------------------------------------------------------
 // All-time (cross-session) totals
 // ---------------------------------------------------------------------------
@@ -577,6 +673,7 @@ test("buildSessionStats: with an aggregate, tokens are reconciled to the authori
 const allTimeAggregates: (SessionAggregate | null)[] = [
   {
     modelID: "claude-opus-4", // large
+    providerID: "anthropic",
     costUsd: 0.5,
     tokens: { input: 1000, output: 500, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
     created: 1_000,
@@ -584,6 +681,7 @@ const allTimeAggregates: (SessionAggregate | null)[] = [
   },
   {
     modelID: "claude-haiku-4-5", // small
+    providerID: "anthropic",
     costUsd: 0.1,
     tokens: { input: 2000, output: 500, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
     created: 3_000,
@@ -612,6 +710,75 @@ test("buildAllTimeTotals: sums sessions, cost, tokens and bills each model at it
   assert.ok(Math.abs(totals.co2Grams - (opusKwh + haikuKwh) * 400) < 1e-9)
   // A large model's tokens must outweigh the small model's, per-token.
   assert.ok(opusKwh > haikuKwh)
+  // Provider slice: both sessions belong to anthropic and sum back to the top.
+  assert.equal(totals.byProvider.length, 1)
+  const anthropic = totals.byProvider[0]
+  assert.equal(anthropic.providerID, "anthropic")
+  assert.equal(anthropic.sessions, 2)
+  assert.equal(anthropic.tokens, 4000)
+  assert.ok(Math.abs(anthropic.energyKwh - totals.energyKwh) < 1e-12)
+  assert.ok(Math.abs(anthropic.costUsd - 0.6) < 1e-12)
+})
+
+test("buildAllTimeTotals: byProvider splits sessions across providers and sums back to totals", () => {
+  const totals = buildAllTimeTotals(
+    [
+      {
+        modelID: "claude-opus-4", // large
+        providerID: "anthropic",
+        costUsd: 1,
+        tokens: { input: 1000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        created: 1_000,
+        updated: 2_000,
+      },
+      {
+        modelID: "gpt-5", // medium
+        providerID: "openai",
+        costUsd: 2,
+        tokens: { input: 2000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        created: 3_000,
+        updated: 4_000,
+      },
+      {
+        modelID: "gpt-5",
+        providerID: "openai",
+        tokens: { input: 3000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 400 },
+      },
+      null, // skipped entirely (not a provider)
+    ],
+    400,
+  )
+  assert.equal(totals.sessions, 3)
+  const byProvider = new Map(totals.byProvider.map((p) => [p.providerID, p]))
+  const anthropic = byProvider.get("anthropic")!
+  const openai = byProvider.get("openai")!
+  assert.equal(anthropic.sessions, 1)
+  assert.equal(openai.sessions, 2)
+  assert.equal(anthropic.tokens, 1000)
+  assert.equal(openai.tokens, 5400) // 2000 + (3000 + 400)
+  assert.ok(Math.abs(anthropic.costUsd - 1) < 1e-12)
+  assert.ok(Math.abs(openai.costUsd - 2) < 1e-12)
+  // Both openai sessions bill at gpt-5's (medium) rate.
+  assert.ok(Math.abs(openai.energyKwh - 5400 * 0.000001 * PUE) < 1e-12)
+  // The provider slices sum back to the top-level totals.
+  assert.ok(Math.abs(totals.energyKwh - (anthropic.energyKwh + openai.energyKwh)) < 1e-12)
+  assert.ok(Math.abs(totals.costUsd - 3) < 1e-12)
+  assert.equal(totals.totalTokens, anthropic.tokens + openai.tokens)
+  // Sorted by energy: openai (2 medium sessions) leads anthropic (1 large).
+  assert.equal(totals.byProvider[0].providerID, "openai")
+})
+
+test("buildAllTimeTotals: sessions without a provider roll up under unknown", () => {
+  const totals = buildAllTimeTotals(
+    [
+      { modelID: "gpt-5", tokens: { input: 100, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 } },
+    ],
+    400,
+  )
+  assert.equal(totals.byProvider.length, 1)
+  assert.equal(totals.byProvider[0].providerID, "unknown")
+  assert.equal(totals.byProvider[0].tokens, 100)
+  assert.equal(totals.byProvider[0].sessions, 1)
 })
 
 test("buildAllTimeTotals: empty input yields all-zero totals, no NaN", () => {
@@ -622,6 +789,7 @@ test("buildAllTimeTotals: empty input yields all-zero totals, no NaN", () => {
   assert.equal(totals.co2Grams, 0)
   assert.equal(totals.firstAt, undefined)
   assert.equal(totals.latestAt, undefined)
+  assert.deepEqual(totals.byProvider, [])
   assert.ok(!Number.isNaN(totals.co2Grams))
 })
 
@@ -634,6 +802,8 @@ test("formatAllTimeTotals: renders the markdown section with en-US numbers", () 
   assert.ok(text.includes("| API cost | $0.60 |"))
   assert.ok(text.includes("| Input | 3,000 |"))
   assert.ok(text.includes("Grid intensity: **400 gCO2/kWh**"))
+  assert.ok(text.includes("### Per-Provider Breakdown"))
+  assert.ok(text.includes("| anthropic | 2 | 4,000 |"))
 })
 
 // ---------------------------------------------------------------------------
@@ -847,6 +1017,10 @@ test("co2_report tool: export writes co2-report.json and co2-report.md, both rea
     assert.equal(parsed.totalTokens, 1500)
     assert.equal(parsed.costUsd, 0.01)
     assert.ok(parsed.co2Grams > 0)
+    assert.equal(parsed.providerBreakdown.length, 1)
+    assert.equal(parsed.providerBreakdown[0].providerID, "anthropic")
+    assert.equal(parsed.providerBreakdown[0].tokens, 1500)
+    assert.ok(parsed.providerBreakdown[0].energyKwh > 0)
 
     const mdOutput = await run(tool, { export: "markdown" }, ctx)
     const mdPath = path.join(dir, "co2-report.md")

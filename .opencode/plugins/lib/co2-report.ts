@@ -10,12 +10,17 @@
 import {
   addModelTokens,
   aggregateTokensByModel,
+  billableTokens,
+  classifyModel,
   computeEquivalents,
   computeModelEnergyBreakdown,
   countAssistantMessages,
   emptyModelTokens,
+  ENERGY_PER_TOKEN_KWH,
   getEcoGrade,
   impactBar,
+  PUE,
+  providerByModelOf,
   providerIDOf,
   safeNumber,
   sumEnergyKwh,
@@ -27,6 +32,9 @@ import {
 
 export interface SessionStats {
   tokensByModel: ReadonlyMap<string, ModelTokens>
+  // Maps each model seen in the message history to the provider that served
+  // it, so the per-model breakdown can be grouped by provider.
+  providerByModel: ReadonlyMap<string, string>
   costUsd: number // USD reported by the provider
   messages: number // assistant messages
   providers: readonly string[]
@@ -42,10 +50,35 @@ function messageTimes(message: UsageMessage): number[] {
 // message list (which only contains messages after the last compaction).
 export interface SessionAggregate {
   modelID?: string
+  providerID?: string
   costUsd?: number
   tokens?: ModelTokens
   created?: number
   updated?: number
+}
+
+// Per-provider slice of the session report's energy breakdown: the per-model
+// breakdown grouped by the provider that served each model (providerByModelOf).
+// Models whose provider is unknown roll up under "unknown".
+export interface ProviderEnergyBreakdown {
+  providerID: string
+  tokens: number
+  energyKwh: number
+}
+
+export function computeProviderEnergyBreakdown(
+  tokensByModel: ReadonlyMap<string, ModelTokens>,
+  providerByModel: ReadonlyMap<string, string>,
+): ProviderEnergyBreakdown[] {
+  const byProvider = new Map<string, ProviderEnergyBreakdown>()
+  for (const b of computeModelEnergyBreakdown(tokensByModel)) {
+    const providerID = providerByModel.get(b.modelID) ?? "unknown"
+    const entry = byProvider.get(providerID) ?? { providerID, tokens: 0, energyKwh: 0 }
+    entry.tokens += b.tokens
+    entry.energyKwh += b.energyKwh
+    byProvider.set(providerID, entry)
+  }
+  return [...byProvider.values()].sort((a, b) => b.energyKwh - a.energyKwh)
 }
 
 type TokenType = keyof ModelTokens
@@ -65,6 +98,19 @@ export interface AllTimeTotals {
   co2Grams: number
   firstAt: number | undefined // epoch ms of the oldest session
   latestAt: number | undefined // epoch ms of the newest session
+  // Sessions grouped by the provider that served them (unknown when the
+  // session list omits it). Per-entry totals sum back up to the top-level ones.
+  byProvider: AllTimeProviderBreakdown[]
+}
+
+// Per-provider slice of the all-time totals: how many sessions each provider
+// served, the billable tokens and energy of those sessions, and their API cost.
+export interface AllTimeProviderBreakdown {
+  providerID: string
+  sessions: number
+  tokens: number
+  energyKwh: number
+  costUsd: number
 }
 
 export function buildAllTimeTotals(
@@ -72,6 +118,7 @@ export function buildAllTimeTotals(
   gridIntensityGco2PerKwh: number,
 ): AllTimeTotals {
   const byModel = new Map<string, ModelTokens>()
+  const byProvider = new Map<string, AllTimeProviderBreakdown>()
   let costUsd = 0
   let firstAt: number | undefined
   let latestAt: number | undefined
@@ -79,11 +126,27 @@ export function buildAllTimeTotals(
   for (const agg of aggregates) {
     if (!agg) continue
     sessions++
+    const providerID = agg.providerID ?? "unknown"
+    const provider = byProvider.get(providerID) ?? {
+      providerID,
+      sessions: 0,
+      tokens: 0,
+      energyKwh: 0,
+      costUsd: 0,
+    }
+    provider.sessions++
+    if (typeof agg.costUsd === "number") {
+      costUsd += agg.costUsd
+      provider.costUsd += agg.costUsd
+    }
     if (isCompleteTokens(agg.tokens)) {
       const modelID = agg.modelID ?? "unknown"
       byModel.set(modelID, addModelTokens(byModel.get(modelID) ?? emptyModelTokens(), agg.tokens))
+      const bill = billableTokens(agg.tokens)
+      provider.tokens += bill
+      provider.energyKwh += bill * ENERGY_PER_TOKEN_KWH[classifyModel(modelID)] * PUE
     }
-    if (typeof agg.costUsd === "number") costUsd += agg.costUsd
+    byProvider.set(providerID, provider)
     if (agg.created) {
       if (firstAt === undefined || agg.created < firstAt) firstAt = agg.created
     }
@@ -104,6 +167,7 @@ export function buildAllTimeTotals(
     co2Grams: energyKwh * gridIntensityGco2PerKwh,
     firstAt,
     latestAt,
+    byProvider: [...byProvider.values()].sort((a, b) => b.energyKwh - a.energyKwh),
   }
 }
 
@@ -119,6 +183,15 @@ export function formatAllTimeTotals(totals: AllTimeTotals, gridIntensityGco2PerK
   const days =
     totals.firstAt !== undefined ? Math.max(0, (now - totals.firstAt) / 86_400_000).toFixed(1) : "n/a"
   const t = totals.tokens
+  const providerBreakdownLines =
+    totals.byProvider.length > 0
+      ? totals.byProvider
+          .map(
+            (p) =>
+              `| ${p.providerID} | ${p.sessions} | ${p.tokens.toLocaleString("en-US")} | ${(p.energyKwh * 1000).toFixed(1)} Wh | ${(p.energyKwh * gridIntensityGco2PerKwh).toFixed(1)} g | $${p.costUsd.toFixed(2)} |`,
+          )
+          .join("\n")
+      : "| None recorded | 0 | 0 | 0.0 Wh | 0.0 g | $0.00 |"
   return [
     `## Eco Report | All-Time Footprint (all sessions)`,
     ``,
@@ -142,6 +215,12 @@ export function formatAllTimeTotals(totals: AllTimeTotals, gridIntensityGco2PerK
     `| Reasoning | ${t.reasoning.toLocaleString("en-US")} |`,
     `| Cache read | ${t.cacheRead.toLocaleString("en-US")} |`,
     `| Cache write | ${t.cacheWrite.toLocaleString("en-US")} |`,
+    ``,
+    `### Per-Provider Breakdown`,
+    ``,
+    `| Provider | Sessions | Tokens | Energy | CO2 | API cost |`,
+    `|---|---|---|---|---|---|`,
+    providerBreakdownLines,
     ``,
     `> Grid intensity: **${gridIntensityGco2PerKwh} gCO2/kWh** (configure via \`OPENCODE_CO2_GRID_INTENSITY\`).`,
   ].join("\n")
@@ -212,12 +291,20 @@ export function buildSessionStats(
   }
 
   let tokensByModel = aggregateTokensByModel(present)
+  const providerByModel = providerByModelOf(present)
   if (isCompleteTokens(aggregate?.tokens)) {
     tokensByModel = reconcileTokensByModel(tokensByModel, aggregate.tokens, aggregate.modelID)
+    // The message list can be truncated after compaction; keep the session's
+    // own model/provider if it is not among the messages so the aggregate
+    // fallback attribution does not get lost under "unknown".
+    if (aggregate?.modelID && aggregate?.providerID && !providerByModel.has(aggregate.modelID)) {
+      providerByModel.set(aggregate.modelID, aggregate.providerID)
+    }
   }
 
   return {
     tokensByModel,
+    providerByModel,
     costUsd:
       aggregate?.costUsd != null
         ? safeNumber(aggregate.costUsd)
@@ -241,6 +328,7 @@ export interface ReportData {
   co2PerMessageGrams: number
   gridIntensityGco2PerKwh: number
   breakdown: ModelEnergyBreakdown[]
+  providerBreakdown: ProviderEnergyBreakdown[]
   tokensByType: ModelTokens
   providers: string[]
 }
@@ -265,6 +353,7 @@ export function buildReportData(stats: SessionStats, gridIntensityGco2PerKwh: nu
     co2PerMessageGrams: stats.messages > 0 ? co2Grams / stats.messages : 0,
     gridIntensityGco2PerKwh,
     breakdown,
+    providerBreakdown: computeProviderEnergyBreakdown(stats.tokensByModel, stats.providerByModel),
     tokensByType: [...stats.tokensByModel.values()].reduce(addModelTokens, emptyModelTokens()),
     providers: [...stats.providers],
   }
@@ -281,6 +370,15 @@ export function formatReport(data: ReportData): string {
           .map((b) => `| ${b.modelID} | ${b.tokens.toLocaleString("en-US")} | ${(b.energyKwh * 1000).toFixed(4)} Wh |`)
           .join("\n")
       : "| None recorded | 0 | 0.0000 Wh |"
+  const providerBreakdownLines =
+    data.providerBreakdown.length > 0
+      ? data.providerBreakdown
+          .map(
+            (p) =>
+              `| ${p.providerID} | ${p.tokens.toLocaleString("en-US")} | ${(p.energyKwh * 1000).toFixed(4)} Wh | ${(p.energyKwh * data.gridIntensityGco2PerKwh).toFixed(4)} g |`,
+          )
+          .join("\n")
+      : "| None recorded | 0 | 0.0000 Wh | 0.0000 g |"
   const providerLines = data.providers.length > 0 ? data.providers.map((p) => `- ${p}`).join("\n") : "- None recorded"
 
   return [
@@ -305,6 +403,12 @@ export function formatReport(data: ReportData): string {
     `| Model | Tokens | Energy |`,
     `|---|---|---|`,
     breakdownLines,
+    ``,
+    `### Per-Provider Breakdown`,
+    ``,
+    `| Provider | Tokens | Energy | CO2 |`,
+    `|---|---|---|---|`,
+    providerBreakdownLines,
     ``,
     `### Carbon Footprint`,
     ``,

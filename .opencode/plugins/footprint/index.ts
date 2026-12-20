@@ -52,6 +52,7 @@ export default Plugin.define({
         if (!info) return null
         return {
           modelID: typeof info.model?.id === "string" ? info.model.id : undefined,
+          providerID: typeof info.model?.providerID === "string" ? info.model.providerID : undefined,
           costUsd: typeof info.cost === "number" ? info.cost : undefined,
           tokens: normalizeAggregateTokens(info.tokens),
           created: typeof info.time?.created === "number" ? info.time.created : undefined,
@@ -94,6 +95,7 @@ export default Plugin.define({
           seen.add(info.id)
           out.push({
             modelID: typeof info.model?.id === "string" ? info.model.id : undefined,
+            providerID: typeof info.model?.providerID === "string" ? info.model.providerID : undefined,
             costUsd: typeof info.cost === "number" ? info.cost : undefined,
             tokens: normalizeAggregateTokens(info.tokens),
             created: typeof info.time?.created === "number" ? info.time.created : undefined,

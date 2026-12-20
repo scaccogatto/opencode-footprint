@@ -245,6 +245,18 @@ export function countAssistantMessages(messages: readonly (UsageMessage | null |
   return messages.filter(isAssistant).length
 }
 
+// Map of modelID -> providerID for the assistant messages that carry a
+// provider, so the per-model breakdown can be grouped by provider later.
+// The last provider seen for a model wins (a model normally maps to one).
+export function providerByModelOf(messages: readonly (UsageMessage | null | undefined)[]): Map<string, string> {
+  return messages.filter(isAssistant).reduce((byModel, message) => {
+    const modelID = modelIDOf(message)
+    const providerID = providerIDOf(message)
+    if (modelID && providerID) byModel.set(modelID, providerID)
+    return byModel
+  }, new Map<string, string>())
+}
+
 // ---------------------------------------------------------------------------
 // Energy / CO2 computation
 // ---------------------------------------------------------------------------
@@ -260,7 +272,7 @@ export interface ModelEnergyBreakdown {
 // regular tokens, a simplification: in reality cache reads are much cheaper
 // (no full forward pass), but no published per-token rate exists for cache
 // tokens specifically, so we fold them into the same estimate.
-function billableTokens(tokens: ModelTokens): number {
+export function billableTokens(tokens: ModelTokens): number {
   return tokens.input + tokens.output + tokens.reasoning + tokens.cacheRead + tokens.cacheWrite
 }
 
